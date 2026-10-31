@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.8.0] — Gated delete from ChatGPT
+
+- **Delete selected from ChatGPT** (owner ruling 2026-10-31), mirroring the Claude flow: each selected conversation's body is fetched LIVE (sequentially, through the 429-aware gate) and sent verbatim to Scry's `verify-deletable` with `source_type: "chatgpt"`; after a confirm, ONLY ids Scry cleared are deleted. `verifyDeletableWithScry` now takes the source type (default `claude`, behaviour unchanged).
+- Delete call: `PATCH backend-api/conversation/<id>` `{"is_visible": false}`. A delete counts as done only when a follow-up GET returns 404 with code `conversation_deleted`; anything else is reported as a failed delete. Ids that are not plain UUIDs (e.g. temporary `local-chatgpt:<uuid>`) are refused and reported.
+- Both calls go through the one request gate under a new `delete` kind (1000 ms spacing). A 429 backs off via the shared cooldown and retries; if it persists the run stops and the remaining ids are reported as not attempted.
+- `SOURCES.<s>.delete` flag drives the dashboard's delete button. +22 tests. Not yet exercised against live chatgpt.com beyond the owner's probe.
+
 ## [3.7.0] — Artifact export capture (typed artifacts via Claude's own Export menu)
 
 - New: typed artifacts made in chat (document type) load their content over a live channel inside the cross-origin frame, so the db capture sees nothing (`no_calls`). The collector now also drives **Claude's own Export menu** in the background tab: dismiss the "Duplicate this artifact" tip, open the title menu, click **Export**, read the offered formats, then click only the wanted format button(s). Markdown offered: Markdown + PDF (document type). PNG offered: PNG (whiteboard). Word is never taken.
