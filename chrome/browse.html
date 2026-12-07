@@ -569,7 +569,9 @@
     .synced-badge.synced { color: var(--ok-color); }
     .synced-badge.stale, .synced-badge.incomplete, .synced-badge.needs-sync { color: var(--warn-color); }
     .synced-badge.missing { color: var(--error-color, #dc2626); }
-    .action-btn.ghost { background: transparent; }
+    .action-btn.ghost { background: transparent; color: var(--primary-color); border: 1px solid var(--primary-color); }
+    .action-btn.ghost:hover:not(:disabled) { background: var(--primary-color); color: white; }
+    .action-btn.ghost:disabled { background: transparent; color: var(--disabled-text); border-color: var(--disabled-bg); }
     .synced-badge.unknown, .synced-badge.tombstoned { color: var(--text-muted); }
 
     .model-badge {
