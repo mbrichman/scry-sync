@@ -294,12 +294,23 @@ function renderTabs() {
   updateActionControlsForSource();
 }
 
-// Delete-from-source is offered ONLY for Claude (the owner's ruling — Scry
-// cannot yet prove a ChatGPT capture completely enough to delete against);
-// the search placeholder names the active source for clarity.
+// Delete-from-source: Claude was the original owner ruling; ChatGPT was
+// enabled client-side by owner ruling 2026-10-31. The server half (the
+// ChatGPT-aware verify-deletable in mbrichman/scry, PR #363) is live and
+// server-authoritative: an id is deleted only if Scry clears it.
+// Each source opts in via SOURCES[s].delete.
+// The search placeholder names the active source for clarity.
+function sourceSupportsDelete(source) {
+  return Boolean(SOURCES[source] && SOURCES[source].delete);
+}
 function updateActionControlsForSource() {
   const deleteBtn = document.getElementById('deleteFromClaudeBtn');
-  if (deleteBtn) deleteBtn.style.display = activeSource === 'claude' ? '' : 'none';
+  if (deleteBtn) {
+    deleteBtn.style.display = sourceSupportsDelete(activeSource) ? '' : 'none';
+    deleteBtn.textContent = `Delete selected from ${activeSource === 'chatgpt' ? 'ChatGPT' : 'Claude'}`;
+  }
+  const checkBtn = document.getElementById('checkChatGptBtn');
+  if (checkBtn) checkBtn.style.display = activeSource === 'chatgpt' ? '' : 'none';
   const searchInput = document.getElementById('searchInput');
   if (searchInput) {
     searchInput.placeholder = `Search ${activeSource === 'claude' ? 'Claude' : 'ChatGPT'} conversations by title...`;
@@ -623,7 +634,7 @@ function displayConversations() {
   if (syncSelected) syncSelected.disabled = false;
   if (syncRecent) syncRecent.disabled = false;
   if (reconcile) reconcile.disabled = false;
-  if (deleteFromClaude) deleteFromClaude.disabled = activeSource !== 'claude';
+  if (deleteFromClaude) deleteFromClaude.disabled = !sourceSupportsDelete(activeSource);
 }
 
 // ===== selection =====
@@ -962,11 +973,17 @@ async function reconcileAndSyncUI() {
   );
 }
 
-// Phase 3 — the gated delete. CLAUDE ONLY (the owner's ruling; the button is
-// hidden on every other tab and this guards it too). Logic is UNCHANGED from
-// the pre-phase-3 page: fetch each selected conversation's body LIVE from
-// Claude, ask Scry's verify-deletable gate which are cleared, confirm, then
-// delete only the cleared ids.
+// Phase 3 — the gated delete. Claude was the original owner ruling; ChatGPT
+// was enabled by owner ruling 2026-10-31 (deleteSelectedFromChatGpt below). The
+// button is hidden on any source without SOURCES[s].delete and each flow
+// guards itself. Claude logic is UNCHANGED from the pre-phase-3 page: fetch
+// each selected conversation's body LIVE from Claude, ask Scry's
+// verify-deletable gate which are cleared, confirm, then delete only the
+// cleared ids.
+function deleteSelected() {
+  return activeSource === 'chatgpt' ? deleteSelectedFromChatGpt(chatGptEntryOptions('delete')) : deleteSelectedFromClaude();
+}
+
 async function deleteSelectedFromClaude() {
   if (activeSource !== 'claude') return;
 
@@ -1081,6 +1098,146 @@ async function deleteSelectedFromClaude() {
       : `Deleted ${deleted} from Claude ✓ (Scry keeps the copy)`,
     failed > 0,
   );
+}
+
+// ChatGPT's gated delete (owner ruling 2026-10-31). The orchestration lives in
+// chatgpt_adapter.js (runChatGptGatedDelete: sequential live body fetch through
+// the 429-aware gate, Scry's verify-deletable gate with source_type chatgpt,
+// delete + verify ONLY cleared ids). This function is just the page chrome.
+async function deleteSelectedFromChatGpt({ checkOnly = false } = {}) {
+  if (activeSource !== 'chatgpt') return;
+
+  const scry = await loadScrySettings();
+  if (!scry.url) { showToast('Set your Scry URL in Options first', true); return; }
+  if (!(await ensureScryPermission(scry.url))) { showToast('Host permission for Scry was declined', true); return; }
+
+  const selected = (sourceItems.chatgpt || []).filter((c) => selectedConversations.has(c.uuid));
+  if (selected.length === 0) {
+    showToast(`Select the conversation(s) to ${checkOnly ? 'check' : 'delete'} first (checkbox; the header checkbox selects every listed row)`, true);
+    return;
+  }
+
+  const progressModal = document.getElementById('progressModal');
+  const progressBar = document.getElementById('progressBar');
+  const progressText = document.getElementById('progressText');
+  const progressStats = document.getElementById('progressStats');
+  progressBar.style.width = '0%';
+  progressStats.textContent = '';
+  progressText.textContent = `Verifying ${selected.length} conversation(s) live against Scry…`;
+  progressModal.style.display = 'block';
+
+  let cancelled = false;
+  document.getElementById('cancelExport').onclick = () => {
+    cancelled = true; progressModal.style.display = 'none'; showToast('Delete cancelled', true);
+  };
+
+  let out;
+  try {
+    const token = sourceCtx.chatgpt.token || await getChatGptAccessToken();
+    sourceCtx.chatgpt.token = token;
+    out = await runChatGptGatedDelete({
+      token,
+      selected: selected.map((c) => ({ uuid: c.uuid, name: c.name || c.title })),
+      verifyWithScry: (items) => verifyDeletableWithScry(scry, items, 'chatgpt'),
+      checkOnly,
+      // Blocked only on files not held: re-sync through the NORMAL ChatGPT
+      // ingest (fetches bytes, reports dead files as file_failures), then the
+      // gate re-verifies those ids once.
+      resync: (c) => SOURCES.chatgpt.syncOne({ ...sourceCtx.chatgpt, token }, { uuid: c.uuid, name: c.name }, scry),
+      isCancelled: () => cancelled,
+      onProgress: (phase, text, frac) => {
+        progressText.textContent = phase === 'delete'
+          ? 'Re-checking and deleting from ChatGPT…'
+          : phase === 'resync' ? 'Re-syncing conversations with missing files…'
+          : `Verifying ${selected.length} conversation(s) live against Scry…`;
+        progressBar.style.width = `${Math.round(frac * 100)}%`;
+        progressStats.textContent = text;
+      },
+      confirm: async (info) => {
+        progressModal.style.display = 'none';
+        const msg =
+          `Permanently delete ${info.cleared} conversation(s) from ChatGPT?\n\n` +
+          `Each is verified fully captured in Scry — its live body still matches the ` +
+          `stored archive.\n\n` +
+          (info.skipped > 0
+            ? `${info.skipped} selected were NOT cleared (${info.blocked} blocked, ` +
+              `${info.fetchFailed} fetch-failed, ${info.refused} refused id, ${info.notAttempted} not fetched) and will be SKIPPED — see console.\n\n`
+            : '') +
+          `This CANNOT be undone at ChatGPT. Scry keeps its copy.`;
+        const ok = window.confirm(msg);
+        if (ok) {
+          progressText.textContent = `Deleting ${info.cleared} from ChatGPT…`;
+          progressBar.style.width = '0%';
+          progressStats.textContent = '';
+          progressModal.style.display = 'block';
+        }
+        return ok;
+      },
+    });
+  } catch (e) {
+    progressModal.style.display = 'none';
+    console.error('ChatGPT delete flow failed', e);
+    showToast(`Delete failed: ${e.message}`, true);
+    return;
+  }
+  progressModal.style.display = 'none';
+  if (cancelled && checkOnly) return;
+
+  if (checkOnly) {
+    showChatGptCheckReport(out.report);
+    return;
+  }
+
+  console.log('ChatGPT delete gate summary:', out.summary, '\ncleared:', out.cleared,
+              '\nblocked:', out.blocked, '\nfetch failures:', out.fetchFailed, '\nrefused:', out.refused);
+  if (out.failed.length) console.warn('ChatGPT delete failures:', out.failed);
+  if (out.notAttempted.length) console.warn('ChatGPT delete not attempted (rate limited):', out.notAttempted);
+  if (out.changedSinceCheck.length) console.warn('ChatGPT delete skipped, changed since the check:', out.changedSinceCheck);
+
+  if (out.cleared.length === 0 && !cancelled) {
+    showToast(`0 cleared for deletion — ${out.blocked.length} blocked, ${out.fetchFailed.length} fetch-failed, ${out.refused.length} refused (see console)`, true);
+    return;
+  }
+  const wasCancelled = cancelled || out.cancelled;
+  if (wasCancelled && out.deleted.length === 0 && out.failed.length === 0) { showToast('Delete cancelled'); return; }
+
+  // Some ids may already be gone at ChatGPT: always refresh the list and
+  // drop the selection when cancelled, then report counts like a normal finish.
+  for (const id of out.deleted) selectedConversations.delete(id);
+  if (wasCancelled) selectedConversations.clear();
+  if (out.deleted.length > 0 || wasCancelled) await loadSourceWithErrorHandling('chatgpt');
+  const bad = out.failed.length;
+  const waiting = out.notAttempted.length;
+  const changed = out.changedSinceCheck.length;
+  const notRun = wasCancelled ? Math.max(0, out.cleared.length - out.deleted.length - bad - changed - waiting) : 0;
+  if (wasCancelled) {
+    showToast(`Cancelled — deleted ${out.deleted.length} from ChatGPT, ${bad} failed, ${waiting + notRun} not attempted` +
+      (changed > 0 ? `, ${changed} changed since the check` : '') + ' (see console)', true);
+    return;
+  }
+  showToast(
+    bad > 0 || waiting > 0 || changed > 0
+      ? `Deleted ${out.deleted.length}/${out.cleared.length} from ChatGPT — ${bad} failed` +
+        (changed > 0 ? `, ${changed} changed since the check (skipped)` : '') +
+        (waiting > 0 ? `, ${waiting} not attempted (rate limited — try again later)` : '') + ' (see console)'
+      : `Deleted ${out.deleted.length} from ChatGPT ✓ (verified gone; Scry keeps the copy)`,
+    bad > 0 || waiting > 0 || changed > 0,
+  );
+}
+
+// Check-only result: counts by reason category + a per-conversation list the
+// owner can copy. Pure text building lives in chatgpt_adapter.js.
+let lastChatGptCheckText = '';
+function showChatGptCheckReport(report) {
+  const c = report.counts;
+  const cats = Object.keys(c.byCategory).sort()
+    .map((k) => `${CHATGPT_CATEGORY_LABELS[k] || k}: ${c.byCategory[k]}`).join(' · ');
+  document.getElementById('checkReportCounts').textContent =
+    `Would delete ${c.wouldDelete} · blocked ${c.blocked} · fetch failed ${c.fetchFailed} · refused ${c.refused}` +
+    (c.notAttempted ? ` · not attempted ${c.notAttempted}` : '') + (cats ? `\nBlocked by: ${cats}` : '');
+  lastChatGptCheckText = formatChatGptCheckReport(report);
+  document.getElementById('checkReportList').textContent = lastChatGptCheckText;
+  document.getElementById('checkReportModal').style.display = 'block';
 }
 
 // Sync a single conversation from its row's Sync button, via the shared sync
@@ -1268,5 +1425,14 @@ function setupEventListeners() {
   if (reconcileBtn) reconcileBtn.addEventListener('click', () => reconcileAndSyncUI());
 
   const deleteFromClaudeBtn = document.getElementById('deleteFromClaudeBtn');
-  if (deleteFromClaudeBtn) deleteFromClaudeBtn.addEventListener('click', () => deleteSelectedFromClaude());
+  if (deleteFromClaudeBtn) deleteFromClaudeBtn.addEventListener('click', () => deleteSelected());
+  const checkBtn = document.getElementById('checkChatGptBtn');
+  if (checkBtn) checkBtn.addEventListener('click', () => deleteSelectedFromChatGpt(chatGptEntryOptions('check')));
+  const closeReport = document.getElementById('checkReportClose');
+  if (closeReport) closeReport.addEventListener('click', () => { document.getElementById('checkReportModal').style.display = 'none'; });
+  const copyReport = document.getElementById('checkReportCopy');
+  if (copyReport) copyReport.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(lastChatGptCheckText); showToast('Report copied'); }
+    catch (e) { showToast(`Copy failed: ${e.message}`, true); }
+  });
 }

@@ -35,7 +35,9 @@ const CHATGPT_API = 'https://chatgpt.com/backend-api';
 //
 // Minimum gap between request STARTS, by kind (ms). One request in flight at a
 // time, so these are also the ceiling on request rate.
-const CHATGPT_MIN_SPACING_MS = { list: 400, body: 1000, asset: 750 };
+// 'delete' (PATCH is_visible:false + its verifying GET) is deliberately no
+// faster than a body fetch: irreversible writes get the gentlest pace.
+const CHATGPT_MIN_SPACING_MS = { list: 400, body: 1000, asset: 750, delete: 1000 };
 // Shared cooldown after a 429 with no usable Retry-After: escalates per
 // consecutive cooldown, capped at the last entry.
 const CHATGPT_COOLDOWN_SCHEDULE_MS = [60000, 120000, 240000, 480000, 900000];
@@ -1332,6 +1334,317 @@ async function withChatGptRateLimitRetry(fn, { maxRetries = CHATGPT_RATE_LIMIT_R
   }
 }
 
+
+// ===== gated DELETE (owner-ruled 2026-10-31; endpoint live-probed the same day) =====
+//
+// Delete = PATCH backend-api/conversation/<id> {"is_visible": false} -> 200
+// {"success":true}. It is only DONE when a follow-up GET answers 404 with
+// code `conversation_deleted`; anything else is a failed delete. Both calls run
+// through the one request gate (kind 'delete'). New chats briefly carry a
+// temporary id `local-chatgpt:<uuid>` that the server rejects: only plain UUIDs
+// from the listing are ever acted on.
+const _CHATGPT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function isDeletableChatGptId(id) {
+  return typeof id === 'string' && _CHATGPT_UUID_RE.test(id);
+}
+function _requireDeletableId(id) {
+  if (!isDeletableChatGptId(id)) throw new Error(`refusing to touch non-UUID ChatGPT id: ${String(id).slice(0, 60)}`);
+}
+
+// Returns { ok, status }. Throws ChatGptRateLimitError on 429 (cools the gate).
+async function deleteChatGptConversation(token, conversationId, accountId) {
+  _requireDeletableId(conversationId);
+  const url = `${CHATGPT_API}/conversation/${conversationId}`;
+  return chatGptGate.run('delete', () => chatGptGate.fetchWith(
+    url, url,
+    {
+      method: 'PATCH', credentials: 'include',
+      headers: { ...chatGptAuthHeaders(token, accountId), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ is_visible: false }),
+    },
+    async (resp) => {
+      _throwIfRateLimited(resp);
+      return { ok: resp.ok, status: resp.status };
+    }));
+}
+
+// True ONLY for 404 whose body carries code `conversation_deleted` (under
+// `detail` or top level). 200, any other 404, errors -> false.
+async function verifyChatGptDeleted(token, conversationId, accountId) {
+  _requireDeletableId(conversationId);
+  const url = `${CHATGPT_API}/conversation/${conversationId}`;
+  return chatGptGate.run('delete', () => chatGptGate.fetchWith(
+    url, url, { credentials: 'include', headers: chatGptAuthHeaders(token, accountId) },
+    async (resp) => {
+      _throwIfRateLimited(resp);
+      if (resp.status !== 404) return false;
+      let body = null;
+      try { body = await resp.json(); } catch { return false; }
+      const code = body && ((body.detail && body.detail.code) || body.code);
+      return code === 'conversation_deleted';
+    }));
+}
+
+// ----- reason categories (check-only report) -----
+//
+// Scry's ChatGPT verify-deletable returns free-text reasons (db/services/
+// chatgpt_delete_gate.py). The dashboard groups them so a dry run reads as
+// counts, not 500 sentences. First matching rule wins per reason; a conversation
+// can carry several categories (counts are per category, not per conversation).
+const CHATGPT_REASON_CATEGORIES = [
+  ['refused',          /not a plain ChatGPT conversation UUID/i],
+  ['stub',             /empty stub/i],
+  ['fidelity',         /^fidelity:/i],
+  ['files_not_held',   /file\(s\) not held|not held in Scry/i],
+  ['files_unidentified', /cannot identify/i],
+  ['drift',            /differ|drift|different content/i],
+  ['lacks',            /\blacks\b|not captured in Scry/i],
+  ['fidelity',         /capture incomplete|no raw-JSON archive|no fidelity verdict|archive mapping is absent/i],
+];
+const CHATGPT_CATEGORY_LABELS = {
+  drift: 'content changed / drifted',
+  lacks: 'missing in Scry',
+  files_not_held: 'files not held',
+  files_unidentified: 'unidentifiable files',
+  fidelity: 'capture incomplete / fidelity',
+  stub: 'live fetch was a stub',
+  refused: 'refused id',
+  fetch_failed: 'fetch failed',
+  other: 'other',
+};
+function categorizeChatGptReasons(reasons) {
+  const cats = new Set();
+  for (const r of reasons || []) {
+    const text = String(r);
+    const hit = CHATGPT_REASON_CATEGORIES.find(([, re]) => re.test(text));
+    cats.add(hit ? hit[0] : 'other');
+  }
+  return [...cats];
+}
+
+// Pure: turn a run's output into the check-only report (counts + per-conversation list).
+function buildChatGptCheckReport(out) {
+  const label = (id, name) => name || id;
+  const wouldDelete = (out.cleared || []).map((id) => ({ source_id: id, title: (out.names && out.names[id]) || id }));
+  const blocked = (out.blocked || []).map((b) => ({
+    source_id: b.source_id, title: b.title || (out.names && out.names[b.source_id]) || b.source_id,
+    reasons: b.reasons || [], categories: categorizeChatGptReasons(b.reasons),
+  }));
+  const byCategory = {};
+  for (const b of blocked) for (const c of b.categories) byCategory[c] = (byCategory[c] || 0) + 1;
+  const fetchFailed = (out.fetchFailed || []).map((f) => ({ source_id: f.source_id, title: label(f.source_id, f.name),
+    reasons: [`fetch failed: ${f.error}`], categories: ['fetch_failed'] }));
+  const refused = (out.refused || []).map((f) => ({ source_id: f.source_id, title: label(f.source_id, f.name),
+    reasons: [f.reason], categories: ['refused'] }));
+  if (fetchFailed.length) byCategory.fetch_failed = fetchFailed.length;
+  if (refused.length) byCategory.refused = (byCategory.refused || 0) + refused.length;
+  return {
+    counts: { wouldDelete: wouldDelete.length, blocked: blocked.length, fetchFailed: fetchFailed.length,
+      refused: refused.length, notAttempted: (out.notAttempted || []).length, byCategory },
+    wouldDelete, blocked: [...blocked, ...fetchFailed, ...refused],
+    notAttempted: out.notAttempted || [], resynced: out.resynced || [], resyncFailed: out.resyncFailed || [],
+  };
+}
+
+// Pure: plain-text rendering of a report, for the Copy button.
+function formatChatGptCheckReport(report) {
+  const c = report.counts;
+  const lines = [`ChatGPT delete check (nothing deleted from ChatGPT; conversations blocked on missing files were re-synced to Scry first)`,
+    `would delete: ${c.wouldDelete}`, `blocked: ${c.blocked}`,
+    `fetch failed: ${c.fetchFailed}`, `refused id: ${c.refused}`, `not attempted (rate limited): ${c.notAttempted}`, ''];
+  const cats = Object.keys(c.byCategory).sort();
+  if (cats.length) {
+    lines.push('blocked by reason category (a conversation may count in several):');
+    for (const k of cats) lines.push(`  ${CHATGPT_CATEGORY_LABELS[k] || k}: ${c.byCategory[k]}`);
+    lines.push('');
+  }
+  if (report.resynced.length) lines.push(`re-synced to record file state: ${report.resynced.length}`, '');
+  if (report.resyncFailed.length) {
+    lines.push(`re-sync failed: ${report.resyncFailed.length}`);
+    for (const f of report.resyncFailed) lines.push(`  ${f.source_id}: ${f.error}`);
+    lines.push('');
+  }
+  for (const r of report.wouldDelete) lines.push(`CLEAR  ${r.source_id}  ${r.title}`);
+  for (const r of report.blocked) {
+    lines.push(`BLOCK  ${r.source_id}  ${r.title}  [${r.categories.join(', ')}]`);
+    for (const why of r.reasons) lines.push(`         - ${why}`);
+  }
+  for (const r of report.notAttempted) lines.push(`SKIP   ${r.source_id}  ${r.name || ''}  [rate limited]`);
+  return lines.join('\n');
+}
+
+// The whole gated-delete flow for ChatGPT, DOM-free so it is testable. Steps:
+// refuse non-UUID ids -> fetch each body LIVE (sequential; verbatim, never
+// pruned) -> `verifyWithScry(items)` (server-authoritative) -> for blocked
+// conversations whose reasons say files are not held, re-sync each through
+// `resync(c)` (the normal ingest path: SOURCES.chatgpt.syncOne, which fetches
+// file bytes and records dead-at-source `file_failures`) and re-verify those
+// once -> `confirm(info)` -> for EACH cleared id: re-fetch live, re-verify that
+// single item, and only then delete + verify gone. An id Scry no longer clears
+// at that moment goes to `changedSinceCheck` and is not touched. A 429 that
+// outlasts the retry budget stops the run (remaining ids are `notAttempted`).
+// `checkOnly` stops after the verify phase (never confirms, never PATCHes) and
+// fills `out.report`. `selected` = [{uuid, name}].
+async function runChatGptGatedDelete({
+  token, accountId = null, selected, verifyWithScry, confirm, resync = null, checkOnly = false,
+  onProgress = () => {}, isCancelled = () => false, retry = {},
+}) {
+  const out = { refused: [], fetchFailed: [], blocked: [], cleared: [], deleted: [], failed: [],
+    changedSinceCheck: [], resynced: [], resyncFailed: [],
+    notAttempted: [], rateLimited: false, cancelled: false, summary: null, report: null,
+    names: Object.fromEntries((selected || []).map((c) => [c.uuid, c.name || c.uuid])) };
+  const label = (c) => c.name || c.uuid;
+  const finish = () => { if (checkOnly) out.report = buildChatGptCheckReport(out); return out; };
+  const eligible = [];
+  for (const c of selected) {
+    if (isDeletableChatGptId(c.uuid)) eligible.push(c);
+    else out.refused.push({ source_id: c.uuid, name: c.name, reason: 'not a plain UUID (temporary or malformed id)' });
+  }
+
+  const items = [];
+  for (let i = 0; i < eligible.length; i++) {
+    if (isCancelled()) { out.cancelled = true; return finish(); }
+    const c = eligible[i];
+    try {
+      const live = await withChatGptRateLimitRetry(() => fetchChatGptConversation(token, c.uuid, accountId), retry);
+      items.push({ source_id: c.uuid, live_body: live });
+    } catch (e) {
+      out.fetchFailed.push({ source_id: c.uuid, name: c.name, error: e.message || String(e) });
+      if (e instanceof ChatGptRateLimitError) {
+        out.rateLimited = true;
+        for (const rest of eligible.slice(i + 1)) out.notAttempted.push({ source_id: rest.uuid, name: rest.name });
+        break;
+      }
+    }
+    onProgress('fetch', `${i + 1}/${eligible.length} fetched`, (i + 1) / eligible.length);
+  }
+  if (items.length === 0) return finish();
+
+  const report = await verifyWithScry(items);
+  const verdicts = new Map();
+  for (const r of (report && report.results) || []) verdicts.set(r.source_id, r);
+  out.summary = report && report.summary;
+
+  // Record dead files: blocked only because bytes are not held -> re-sync
+  // through the normal ingest, then ask Scry once more about just those ids.
+  if (typeof resync === 'function') {
+    const fileBlocked = eligible.filter((c) => {
+      const v = verdicts.get(c.uuid);
+      return v && !v.deletable && categorizeChatGptReasons(v.reasons).includes('files_not_held');
+    });
+    const resyncedItems = [];
+    for (let i = 0; i < fileBlocked.length; i++) {
+      if (isCancelled()) { out.cancelled = true; break; }
+      const c = fileBlocked[i];
+      try {
+        await resync(c);
+        out.resynced.push(c.uuid);
+        resyncedItems.push(items.find((it) => it.source_id === c.uuid));
+      } catch (e) {
+        out.resyncFailed.push({ source_id: c.uuid, name: c.name, error: e.message || String(e) });
+        if (e instanceof ChatGptRateLimitError) {
+          out.rateLimited = true;
+          for (const rest of fileBlocked.slice(i + 1)) {
+            out.resyncFailed.push({ source_id: rest.uuid, name: rest.name, error: 'not re-synced (rate limited)' });
+          }
+          break;
+        }
+      }
+      onProgress('resync', `${i + 1}/${fileBlocked.length} re-synced`, (i + 1) / fileBlocked.length);
+    }
+    if (isCancelled()) out.cancelled = true;
+    if (out.cancelled) return finish(); // cancelled during re-sync: no recheck, no confirm
+    const toRecheck = resyncedItems.filter(Boolean);
+    if (toRecheck.length) {
+      const again = await verifyWithScry(toRecheck);
+      for (const r of (again && again.results) || []) verdicts.set(r.source_id, r);
+      out.summary = (again && again.summary) || out.summary;
+    }
+  }
+
+  for (const [id, r] of verdicts) {
+    if (!r.deletable) out.blocked.push({ source_id: id, title: r.title, reasons: r.reasons || [] });
+  }
+  // Only ids we actually sent AND Scry cleared; order follows the selection.
+  const sent = new Set(items.map((it) => it.source_id));
+  const toDelete = eligible.filter((c) => sent.has(c.uuid) && verdicts.get(c.uuid) && verdicts.get(c.uuid).deletable);
+  out.cleared = toDelete.map((c) => c.uuid);
+  if (checkOnly) return finish();
+  if (toDelete.length === 0) return out;
+
+  const skipped = out.blocked.length + out.fetchFailed.length + out.refused.length + out.notAttempted.length;
+  if (!(await confirm({ cleared: toDelete.length, blocked: out.blocked.length,
+    fetchFailed: out.fetchFailed.length, refused: out.refused.length,
+    notAttempted: out.notAttempted.length, skipped }))) {
+    out.cancelled = true; return out;
+  }
+
+  for (let i = 0; i < toDelete.length; i++) {
+    if (isCancelled()) { out.cancelled = true; break; }
+    const c = toDelete[i];
+    let patched = false;
+    let rechecking = true;
+    try {
+      // Re-verify RIGHT before the PATCH: the conversation may have changed
+      // (or Scry's view of it) since the batch check, which can be long ago.
+      const live = await withChatGptRateLimitRetry(() => fetchChatGptConversation(token, c.uuid, accountId), retry);
+      let verdict;
+      try {
+        const rep = await verifyWithScry([{ source_id: c.uuid, live_body: live }]);
+        verdict = ((rep && rep.results) || []).find((r) => r.source_id === c.uuid);
+      } catch (e) {
+        out.changedSinceCheck.push({ source_id: c.uuid, name: c.name,
+          reasons: [`re-check could not complete: ${e.message || String(e)}`] });
+        onProgress('delete', `${out.deleted.length} deleted, ${out.failed.length} failed of ${toDelete.length}`, (i + 1) / toDelete.length);
+        continue;
+      }
+      if (!verdict || !verdict.deletable) {
+        out.changedSinceCheck.push({ source_id: c.uuid, name: c.name,
+          reasons: (verdict && verdict.reasons) || ['Scry did not clear this conversation on the re-check'] });
+        onProgress('delete', `${out.deleted.length} deleted, ${out.failed.length} failed of ${toDelete.length}`, (i + 1) / toDelete.length);
+        continue;
+      }
+      rechecking = false;
+      const r = await withChatGptRateLimitRetry(() => deleteChatGptConversation(token, c.uuid, accountId), retry);
+      if (!r.ok) {
+        out.failed.push({ source_id: c.uuid, name: c.name, error: `PATCH ${r.status}` });
+      } else if (patched = true, await withChatGptRateLimitRetry(() => verifyChatGptDeleted(token, c.uuid, accountId), retry)) {
+        out.deleted.push(c.uuid);
+      } else {
+        out.failed.push({ source_id: c.uuid, name: c.name,
+          error: 'delete sent but verification did not see conversation_deleted' });
+      }
+    } catch (e) {
+      if (e instanceof ChatGptRateLimitError) {
+        out.rateLimited = true;
+        if (rechecking) {
+          // Never reached the PATCH: this id was not attempted either.
+          for (const rest of toDelete.slice(i)) out.notAttempted.push({ source_id: rest.uuid, name: rest.name });
+          break;
+        }
+        out.failed.push({ source_id: c.uuid, name: c.name, error: patched
+          ? `rate limited while verifying (${label(c)}): the delete may have succeeded -- re-check this conversation in ChatGPT`
+          : `rate limited (${label(c)}): stopped` });
+        for (const rest of toDelete.slice(i + 1)) out.notAttempted.push({ source_id: rest.uuid, name: rest.name });
+        break;
+      }
+      // Past the re-check, a non-429 error (e.g. a network drop) may have
+      // landed server-side: never report it as a plain failure.
+      out.failed.push({ source_id: c.uuid, name: c.name, error: rechecking
+        ? (e.message || String(e))
+        : `${e.message || String(e)} (${label(c)}): the delete may have succeeded -- re-check this conversation in ChatGPT` });
+    }
+    onProgress('delete', `${out.deleted.length} deleted, ${out.failed.length} failed of ${toDelete.length}`, (i + 1) / toDelete.length);
+  }
+  return out;
+}
+
+// What a dashboard entry point passes to the flow: the check button is a dry
+// run, the delete button never is. Pure so it is testable without a DOM.
+function chatGptEntryOptions(kind) {
+  return { checkOnly: kind === 'check' };
+}
+
 // Node (vitest): expose the PURE surface for testing. Browser: these are globals.
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
@@ -1348,6 +1661,15 @@ if (typeof module !== 'undefined' && module.exports) {
     chatGptApiGet,
     listChatGptConversations,
     fetchChatGptConversation,
+    deleteChatGptConversation,
+    verifyChatGptDeleted,
+    isDeletableChatGptId,
+    runChatGptGatedDelete,
+    categorizeChatGptReasons,
+    chatGptEntryOptions,
+    buildChatGptCheckReport,
+    formatChatGptCheckReport,
+    CHATGPT_CATEGORY_LABELS,
     CHATGPT_MIN_SPACING_MS,
     CHATGPT_COOLDOWN_SCHEDULE_MS,
     CHATGPT_COOLDOWN_RESET_MS,

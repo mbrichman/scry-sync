@@ -906,9 +906,9 @@ describe('diagnostics: export test (dry run)', () => {
 });
 
 describe('release', () => {
-  it('manifest version is 3.7.2 and still has no static artifact content scripts', () => {
+  it('manifest version is 3.8.0 and still has no static artifact content scripts', () => {
     const m = JSON.parse(fs.readFileSync('chrome/manifest.json', 'utf8'));
-    expect(m.version).toBe('3.7.2');
+    expect(m.version).toBe('3.8.0');
     expect(JSON.stringify(m.content_scripts)).not.toContain('artifact_');
     expect(m.permissions).toContain('tabs');
   });
