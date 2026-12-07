@@ -295,10 +295,10 @@ function renderTabs() {
 }
 
 // Delete-from-source: Claude was the original owner ruling; ChatGPT was
-// enabled client-side by owner ruling 2026-10-31. The server half (a
-// ChatGPT-aware verify-deletable in mbrichman/scry) is PENDING: until it is
-// deployed every ChatGPT delete is blocked by the server (fails closed), so
-// the button reports 0 cleared. Each source opts in via SOURCES[s].delete.
+// enabled client-side by owner ruling 2026-10-31. The server half (the
+// ChatGPT-aware verify-deletable in mbrichman/scry, PR #363) is live and
+// server-authoritative: an id is deleted only if Scry clears it.
+// Each source opts in via SOURCES[s].delete.
 // The search placeholder names the active source for clarity.
 function sourceSupportsDelete(source) {
   return Boolean(SOURCES[source] && SOURCES[source].delete);
@@ -981,7 +981,7 @@ async function reconcileAndSyncUI() {
 // verify-deletable gate which are cleared, confirm, then delete only the
 // cleared ids.
 function deleteSelected() {
-  return activeSource === 'chatgpt' ? deleteSelectedFromChatGpt() : deleteSelectedFromClaude();
+  return activeSource === 'chatgpt' ? deleteSelectedFromChatGpt(chatGptEntryOptions('delete')) : deleteSelectedFromClaude();
 }
 
 async function deleteSelectedFromClaude() {
@@ -1181,7 +1181,7 @@ async function deleteSelectedFromChatGpt({ checkOnly = false } = {}) {
     return;
   }
   progressModal.style.display = 'none';
-  if (cancelled) return;
+  if (cancelled && checkOnly) return;
 
   if (checkOnly) {
     showChatGptCheckReport(out.report);
@@ -1194,17 +1194,27 @@ async function deleteSelectedFromChatGpt({ checkOnly = false } = {}) {
   if (out.notAttempted.length) console.warn('ChatGPT delete not attempted (rate limited):', out.notAttempted);
   if (out.changedSinceCheck.length) console.warn('ChatGPT delete skipped, changed since the check:', out.changedSinceCheck);
 
-  if (out.cleared.length === 0) {
+  if (out.cleared.length === 0 && !cancelled) {
     showToast(`0 cleared for deletion — ${out.blocked.length} blocked, ${out.fetchFailed.length} fetch-failed, ${out.refused.length} refused (see console)`, true);
     return;
   }
-  if (out.cancelled && out.deleted.length === 0 && out.failed.length === 0) { showToast('Delete cancelled'); return; }
+  const wasCancelled = cancelled || out.cancelled;
+  if (wasCancelled && out.deleted.length === 0 && out.failed.length === 0) { showToast('Delete cancelled'); return; }
 
+  // Some ids may already be gone at ChatGPT: always refresh the list and
+  // drop the selection when cancelled, then report counts like a normal finish.
   for (const id of out.deleted) selectedConversations.delete(id);
-  if (out.deleted.length > 0) await loadSourceWithErrorHandling('chatgpt');
+  if (wasCancelled) selectedConversations.clear();
+  if (out.deleted.length > 0 || wasCancelled) await loadSourceWithErrorHandling('chatgpt');
   const bad = out.failed.length;
   const waiting = out.notAttempted.length;
   const changed = out.changedSinceCheck.length;
+  const notRun = wasCancelled ? Math.max(0, out.cleared.length - out.deleted.length - bad - changed - waiting) : 0;
+  if (wasCancelled) {
+    showToast(`Cancelled — deleted ${out.deleted.length} from ChatGPT, ${bad} failed, ${waiting + notRun} not attempted` +
+      (changed > 0 ? `, ${changed} changed since the check` : '') + ' (see console)', true);
+    return;
+  }
   showToast(
     bad > 0 || waiting > 0 || changed > 0
       ? `Deleted ${out.deleted.length}/${out.cleared.length} from ChatGPT — ${bad} failed` +
@@ -1417,7 +1427,7 @@ function setupEventListeners() {
   const deleteFromClaudeBtn = document.getElementById('deleteFromClaudeBtn');
   if (deleteFromClaudeBtn) deleteFromClaudeBtn.addEventListener('click', () => deleteSelected());
   const checkBtn = document.getElementById('checkChatGptBtn');
-  if (checkBtn) checkBtn.addEventListener('click', () => deleteSelectedFromChatGpt({ checkOnly: true }));
+  if (checkBtn) checkBtn.addEventListener('click', () => deleteSelectedFromChatGpt(chatGptEntryOptions('check')));
   const closeReport = document.getElementById('checkReportClose');
   if (closeReport) closeReport.addEventListener('click', () => { document.getElementById('checkReportModal').style.display = 'none'; });
   const copyReport = document.getElementById('checkReportCopy');

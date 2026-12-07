@@ -1449,7 +1449,7 @@ function buildChatGptCheckReport(out) {
 // Pure: plain-text rendering of a report, for the Copy button.
 function formatChatGptCheckReport(report) {
   const c = report.counts;
-  const lines = [`ChatGPT delete check (no delete performed)`,
+  const lines = [`ChatGPT delete check (nothing deleted from ChatGPT; conversations blocked on missing files were re-synced to Scry first)`,
     `would delete: ${c.wouldDelete}`, `blocked: ${c.blocked}`,
     `fetch failed: ${c.fetchFailed}`, `refused id: ${c.refused}`, `not attempted (rate limited): ${c.notAttempted}`, ''];
   const cats = Object.keys(c.byCategory).sort();
@@ -1552,6 +1552,8 @@ async function runChatGptGatedDelete({
       }
       onProgress('resync', `${i + 1}/${fileBlocked.length} re-synced`, (i + 1) / fileBlocked.length);
     }
+    if (isCancelled()) out.cancelled = true;
+    if (out.cancelled) return finish(); // cancelled during re-sync: no recheck, no confirm
     const toRecheck = resyncedItems.filter(Boolean);
     if (toRecheck.length) {
       const again = await verifyWithScry(toRecheck);
@@ -1626,11 +1628,21 @@ async function runChatGptGatedDelete({
         for (const rest of toDelete.slice(i + 1)) out.notAttempted.push({ source_id: rest.uuid, name: rest.name });
         break;
       }
-      out.failed.push({ source_id: c.uuid, name: c.name, error: e.message || String(e) });
+      // Past the re-check, a non-429 error (e.g. a network drop) may have
+      // landed server-side: never report it as a plain failure.
+      out.failed.push({ source_id: c.uuid, name: c.name, error: rechecking
+        ? (e.message || String(e))
+        : `${e.message || String(e)} (${label(c)}): the delete may have succeeded -- re-check this conversation in ChatGPT` });
     }
     onProgress('delete', `${out.deleted.length} deleted, ${out.failed.length} failed of ${toDelete.length}`, (i + 1) / toDelete.length);
   }
   return out;
+}
+
+// What a dashboard entry point passes to the flow: the check button is a dry
+// run, the delete button never is. Pure so it is testable without a DOM.
+function chatGptEntryOptions(kind) {
+  return { checkOnly: kind === 'check' };
 }
 
 // Node (vitest): expose the PURE surface for testing. Browser: these are globals.
@@ -1654,6 +1666,7 @@ if (typeof module !== 'undefined' && module.exports) {
     isDeletableChatGptId,
     runChatGptGatedDelete,
     categorizeChatGptReasons,
+    chatGptEntryOptions,
     buildChatGptCheckReport,
     formatChatGptCheckReport,
     CHATGPT_CATEGORY_LABELS,

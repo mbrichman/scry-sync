@@ -227,3 +227,51 @@ describe('record dead files via the normal ingest path', () => {
     expect(out.resyncFailed.map((r) => r.source_id)).toEqual([ID1, ID2]);
   });
 });
+
+describe('review fixes', () => {
+  const fileBlocked = (items) => ({ results: items.map((i) => ({ source_id: i.source_id, deletable: false,
+    reasons: ['1 referenced file(s) not held in Scry and not proven dead (x)'] })) });
+
+  it('cancel during re-sync returns cancelled; confirm is never called, no PATCH', async () => {
+    const log = world({ bodyFor: (id) => ({ conversation_id: id, mapping: {} }) });
+    let cancel = false, confirmed = 0, verifyCalls = 0;
+    const out = await runChatGptGatedDelete({ token: 't', selected: sel, confirm: async () => { confirmed++; return true; },
+      isCancelled: () => cancel,
+      verifyWithScry: async (items) => { verifyCalls++; return fileBlocked(items); },
+      resync: async () => { cancel = true; } });
+    expect(out.cancelled).toBe(true);
+    expect(confirmed).toBe(0);
+    expect(verifyCalls).toBe(1); // no re-verify after cancel
+    expect(log.patched).toEqual([]);
+  });
+
+  it('a non-429 error thrown by the PATCH is reported as possibly succeeded', async () => {
+    world({ bodyFor: (id) => ({ conversation_id: id, mapping: {} }) });
+    const inner = global.fetch;
+    global.fetch = async (u, i) => { if (i && i.method === 'PATCH') throw new TypeError('network down'); return inner(u, i); };
+    const out = await runChatGptGatedDelete({ token: 't', selected: [sel[0]], confirm: async () => true,
+      verifyWithScry: async (items) => ({ results: items.map((i) => ({ source_id: i.source_id, deletable: true })) }) });
+    expect(out.deleted).toEqual([]);
+    expect(out.failed[0].error).toMatch(/may have succeeded.*re-check this conversation in ChatGPT/);
+  });
+
+  it('entry points: check passes checkOnly:true, delete does not', () => {
+    expect(adapter.chatGptEntryOptions('check')).toEqual({ checkOnly: true });
+    expect(adapter.chatGptEntryOptions('delete')).toEqual({ checkOnly: false });
+    expect(adapter.chatGptEntryOptions()).toEqual({ checkOnly: false });
+  });
+
+  it('browse.js wires the buttons through chatGptEntryOptions', () => {
+    const src = require('fs').readFileSync('chrome/browse.js', 'utf8');
+    expect(src).toContain("deleteSelectedFromChatGpt(chatGptEntryOptions('check'))");
+    expect(src).toContain("deleteSelectedFromChatGpt(chatGptEntryOptions('delete'))");
+    expect(src).not.toMatch(/deleteSelectedFromChatGpt\(\{\s*checkOnly: true/);
+  });
+
+  it('check-only wording says conversations are re-synced', () => {
+    const html = require('fs').readFileSync('chrome/browse.html', 'utf8');
+    expect(html).toMatch(/Nothing is deleted from ChatGPT\. Conversations blocked on missing files are re-synced to Scry first/);
+    expect(formatChatGptCheckReport({ counts: { wouldDelete: 0, blocked: 0, fetchFailed: 0, refused: 0, notAttempted: 0, byCategory: {} },
+      wouldDelete: [], blocked: [], notAttempted: [], resynced: [], resyncFailed: [] })).toMatch(/re-synced to Scry first/);
+  });
+});
