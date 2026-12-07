@@ -122,7 +122,7 @@ describe('verifyChatGptDeleted', () => {
 
 // ---- the flow ----
 function flowDeps(over = {}) {
-  const log = { fetched: [], patched: [], verified: [], confirmMsg: null, verifyItems: null };
+  const log = { fetched: [], patched: [], verified: [], confirmMsg: null, verifyItems: null, verifyCalls: [] };
   const deleted = new Set();
   global.fetch = async (url, init) => {
     const id = url.split('/').pop();
@@ -141,7 +141,8 @@ function flowDeps(over = {}) {
     token: 'tok', accountId: null,
     selected: [{ uuid: ID1, name: 'one' }, { uuid: ID2, name: 'two' }, { uuid: ID3, name: 'three' }],
     verifyWithScry: async (items) => {
-      log.verifyItems = items;
+      log.verifyCalls.push(items);
+      if (!log.verifyItems) log.verifyItems = items; // the BATCH call; per-item re-checks follow
       return { results: items.map((it) => ({ source_id: it.source_id, deletable: !(over.blocked || []).includes(it.source_id), reasons: ['r'] })) };
     },
     confirm: async (info) => { log.confirmMsg = info; return over.confirm !== false; },
@@ -155,7 +156,7 @@ describe('runChatGptGatedDelete', () => {
   it('fetches bodies live and sends them VERBATIM with the cleared set; deletes only cleared ids', async () => {
     const { deps, log } = flowDeps({ blocked: [ID2] });
     const out = await runChatGptGatedDelete(deps);
-    expect(log.fetched).toEqual([ID1, ID2, ID3]);
+    expect(log.fetched.slice(0, 3)).toEqual([ID1, ID2, ID3]);
     expect(log.verifyItems.map((i) => i.source_id)).toEqual([ID1, ID2, ID3]);
     expect(log.verifyItems[0].live_body).toEqual({ id: ID1, mapping: { n: { synthetic: true } } });
     expect(log.patched).toEqual([ID1, ID3]);
@@ -196,7 +197,8 @@ describe('runChatGptGatedDelete', () => {
     } });
     const out = await runChatGptGatedDelete(deps);
     expect(out.refused.map((r) => r.source_id)).toEqual(['local-chatgpt:' + ID1, 'junk']);
-    expect(log.fetched).toEqual([ID2]);
+    expect(log.fetched[0]).toBe(ID2);
+    expect(log.fetched.every((x) => x === ID2)).toBe(true);
     expect(log.verifyItems.map((i) => i.source_id)).toEqual([ID2]);
     expect(log.patched).toEqual([ID2]);
   });

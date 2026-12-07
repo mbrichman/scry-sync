@@ -309,6 +309,8 @@ function updateActionControlsForSource() {
     deleteBtn.style.display = sourceSupportsDelete(activeSource) ? '' : 'none';
     deleteBtn.textContent = `Delete selected from ${activeSource === 'chatgpt' ? 'ChatGPT' : 'Claude'}`;
   }
+  const checkBtn = document.getElementById('checkChatGptBtn');
+  if (checkBtn) checkBtn.style.display = activeSource === 'chatgpt' ? '' : 'none';
   const searchInput = document.getElementById('searchInput');
   if (searchInput) {
     searchInput.placeholder = `Search ${activeSource === 'claude' ? 'Claude' : 'ChatGPT'} conversations by title...`;
@@ -1102,7 +1104,7 @@ async function deleteSelectedFromClaude() {
 // chatgpt_adapter.js (runChatGptGatedDelete: sequential live body fetch through
 // the 429-aware gate, Scry's verify-deletable gate with source_type chatgpt,
 // delete + verify ONLY cleared ids). This function is just the page chrome.
-async function deleteSelectedFromChatGpt() {
+async function deleteSelectedFromChatGpt({ checkOnly = false } = {}) {
   if (activeSource !== 'chatgpt') return;
 
   const scry = await loadScrySettings();
@@ -1111,7 +1113,7 @@ async function deleteSelectedFromChatGpt() {
 
   const selected = (sourceItems.chatgpt || []).filter((c) => selectedConversations.has(c.uuid));
   if (selected.length === 0) {
-    showToast('Select the conversation(s) to delete first (checkbox)', true);
+    showToast(`Select the conversation(s) to ${checkOnly ? 'check' : 'delete'} first (checkbox; the header checkbox selects every listed row)`, true);
     return;
   }
 
@@ -1137,10 +1139,17 @@ async function deleteSelectedFromChatGpt() {
       token,
       selected: selected.map((c) => ({ uuid: c.uuid, name: c.name || c.title })),
       verifyWithScry: (items) => verifyDeletableWithScry(scry, items, 'chatgpt'),
+      checkOnly,
+      // Blocked only on files not held: re-sync through the NORMAL ChatGPT
+      // ingest (fetches bytes, reports dead files as file_failures), then the
+      // gate re-verifies those ids once.
+      resync: (c) => SOURCES.chatgpt.syncOne({ ...sourceCtx.chatgpt, token }, { uuid: c.uuid, name: c.name }, scry),
       isCancelled: () => cancelled,
       onProgress: (phase, text, frac) => {
         progressText.textContent = phase === 'delete'
-          ? 'Deleting from ChatGPT…' : `Verifying ${selected.length} conversation(s) live against Scry…`;
+          ? 'Re-checking and deleting from ChatGPT…'
+          : phase === 'resync' ? 'Re-syncing conversations with missing files…'
+          : `Verifying ${selected.length} conversation(s) live against Scry…`;
         progressBar.style.width = `${Math.round(frac * 100)}%`;
         progressStats.textContent = text;
       },
@@ -1174,10 +1183,16 @@ async function deleteSelectedFromChatGpt() {
   progressModal.style.display = 'none';
   if (cancelled) return;
 
+  if (checkOnly) {
+    showChatGptCheckReport(out.report);
+    return;
+  }
+
   console.log('ChatGPT delete gate summary:', out.summary, '\ncleared:', out.cleared,
               '\nblocked:', out.blocked, '\nfetch failures:', out.fetchFailed, '\nrefused:', out.refused);
   if (out.failed.length) console.warn('ChatGPT delete failures:', out.failed);
   if (out.notAttempted.length) console.warn('ChatGPT delete not attempted (rate limited):', out.notAttempted);
+  if (out.changedSinceCheck.length) console.warn('ChatGPT delete skipped, changed since the check:', out.changedSinceCheck);
 
   if (out.cleared.length === 0) {
     showToast(`0 cleared for deletion — ${out.blocked.length} blocked, ${out.fetchFailed.length} fetch-failed, ${out.refused.length} refused (see console)`, true);
@@ -1189,13 +1204,30 @@ async function deleteSelectedFromChatGpt() {
   if (out.deleted.length > 0) await loadSourceWithErrorHandling('chatgpt');
   const bad = out.failed.length;
   const waiting = out.notAttempted.length;
+  const changed = out.changedSinceCheck.length;
   showToast(
-    bad > 0 || waiting > 0
+    bad > 0 || waiting > 0 || changed > 0
       ? `Deleted ${out.deleted.length}/${out.cleared.length} from ChatGPT — ${bad} failed` +
+        (changed > 0 ? `, ${changed} changed since the check (skipped)` : '') +
         (waiting > 0 ? `, ${waiting} not attempted (rate limited — try again later)` : '') + ' (see console)'
       : `Deleted ${out.deleted.length} from ChatGPT ✓ (verified gone; Scry keeps the copy)`,
-    bad > 0 || waiting > 0,
+    bad > 0 || waiting > 0 || changed > 0,
   );
+}
+
+// Check-only result: counts by reason category + a per-conversation list the
+// owner can copy. Pure text building lives in chatgpt_adapter.js.
+let lastChatGptCheckText = '';
+function showChatGptCheckReport(report) {
+  const c = report.counts;
+  const cats = Object.keys(c.byCategory).sort()
+    .map((k) => `${CHATGPT_CATEGORY_LABELS[k] || k}: ${c.byCategory[k]}`).join(' · ');
+  document.getElementById('checkReportCounts').textContent =
+    `Would delete ${c.wouldDelete} · blocked ${c.blocked} · fetch failed ${c.fetchFailed} · refused ${c.refused}` +
+    (c.notAttempted ? ` · not attempted ${c.notAttempted}` : '') + (cats ? `\nBlocked by: ${cats}` : '');
+  lastChatGptCheckText = formatChatGptCheckReport(report);
+  document.getElementById('checkReportList').textContent = lastChatGptCheckText;
+  document.getElementById('checkReportModal').style.display = 'block';
 }
 
 // Sync a single conversation from its row's Sync button, via the shared sync
@@ -1384,4 +1416,13 @@ function setupEventListeners() {
 
   const deleteFromClaudeBtn = document.getElementById('deleteFromClaudeBtn');
   if (deleteFromClaudeBtn) deleteFromClaudeBtn.addEventListener('click', () => deleteSelected());
+  const checkBtn = document.getElementById('checkChatGptBtn');
+  if (checkBtn) checkBtn.addEventListener('click', () => deleteSelectedFromChatGpt({ checkOnly: true }));
+  const closeReport = document.getElementById('checkReportClose');
+  if (closeReport) closeReport.addEventListener('click', () => { document.getElementById('checkReportModal').style.display = 'none'; });
+  const copyReport = document.getElementById('checkReportCopy');
+  if (copyReport) copyReport.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(lastChatGptCheckText); showToast('Report copied'); }
+    catch (e) { showToast(`Copy failed: ${e.message}`, true); }
+  });
 }

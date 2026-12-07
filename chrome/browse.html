@@ -822,6 +822,10 @@
                 title="Delete the SELECTED conversations from the active source (Claude or ChatGPT) — but only after Scry re-verifies each one live (capture complete AND live body matches the archive). Irreversible at the source; Scry keeps its copy.">
           Delete selected from Claude
         </button>
+        <button class="action-btn ghost" id="checkChatGptBtn" style="display:none"
+                title="Dry run for ChatGPT: fetch each selected conversation live, re-sync the ones blocked on missing files (so dead files get recorded in Scry), ask Scry's delete gate, and show what WOULD be deleted and why the rest are blocked. Nothing is deleted at ChatGPT.">
+          Check selected (no delete)
+        </button>
       </div>
       <div id="statusError" role="alert" style="display:none; color: var(--warn-color); font-size: 13px; padding: 6px 0;"></div>
     </div>
@@ -854,6 +858,18 @@
         <div id="progressStats" style="margin-top: 10px; font-size: 14px; color: var(--text-secondary);"></div>
       </div>
       <button id="cancelExport" style="padding: 8px 16px; background: var(--cancel-btn); color: white; border: none; border-radius: 4px; cursor: pointer;">Cancel</button>
+    </div>
+  </div>
+
+  <div id="checkReportModal" style="display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: var(--modal-overlay); z-index: 3100;">
+    <div style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: var(--bg-card); padding: 24px; border-radius: 8px; width: min(900px, 92vw); max-height: 86vh; display: flex; flex-direction: column; color: var(--text-primary);">
+      <h3 style="margin-top: 0;">ChatGPT delete check <span style="font-weight: normal; font-size: 13px; color: var(--text-secondary);">(nothing was deleted)</span></h3>
+      <div id="checkReportCounts" style="white-space: pre-wrap; font-size: 14px; margin-bottom: 10px;"></div>
+      <pre id="checkReportList" style="flex: 1; overflow: auto; margin: 0; padding: 10px; font-size: 12px; white-space: pre-wrap; background: var(--progress-bg); border-radius: 4px;"></pre>
+      <div style="margin-top: 14px; display: flex; gap: 8px;">
+        <button class="action-btn" id="checkReportCopy">Copy report</button>
+        <button class="action-btn ghost" id="checkReportClose">Close</button>
+      </div>
     </div>
   </div>
 
